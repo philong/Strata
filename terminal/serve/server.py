@@ -8019,9 +8019,11 @@ def make_handler(svc: Service):
                     # `limit.output` (with `limit.context` beside it), llama-swap's readers read
                     # meta.llamaswap.max_output_tokens.  Without them a client guesses (1,024, 32k, or its own default)
                     # the context size under the names other APIs use too (vLLM's max_model_len, OpenRouter's
-                    # context_length), so a client that sizes its window from /v1/models reads it
+                    # context_length), so a client that sizes its window from /v1/models reads it.
+                    # "source": "preset" as llama-server's router sends it on every entry: the model's arguments come
+                    # from a config, like a --models-preset section.  pi lists an unloaded model only with that mark.
                     model = {"id": svc.model, "object": "model", "created": created, "owned_by": "strata",
-                             "status": {"value": "loaded"},
+                             "status": {"value": "loaded"}, "source": "preset",
                              "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx,
                              "limit": {"context": ctx, "output": cap},
                              "meta": {"n_ctx": ctx, "llamaswap": {"max_output_tokens": cap}},
