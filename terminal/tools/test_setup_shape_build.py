@@ -40,7 +40,7 @@ class ShapeEngineBuild(unittest.TestCase):
             def fake_run(cmd, *args, **kw):
                 cmds.append([str(c) for c in cmd])
                 if "--build" in cmd:                   # the compile: leave the executable where the build puts it
-                    exe = src / f"build-{shape}" / shape_engine.exe_name(shape)
+                    exe = src / f"build-{shape}" / (setup.qwen4_family.STRATA_EXE if shape == setup.qwen4_family.SHAPE else shape_engine.exe_name(shape))
                     exe.parent.mkdir(parents=True, exist_ok=True)
                     exe.write_text("", encoding="utf-8")
 
@@ -51,9 +51,28 @@ class ShapeEngineBuild(unittest.TestCase):
                     mock.patch.object(setup, "install_build_tools", tools), \
                     mock.patch.object(setup.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
                     mock.patch.object(setup.sys, "platform", "linux"), \
+                    mock.patch.object(setup, "rocm_root", return_value=(Path("/opt/rocm"), ["/opt/rocm/lib"])), \
+                    mock.patch.object(setup, "rocm_clang", return_value=Path("/opt/rocm/llvm/bin/clang++")), \
+                    mock.patch.dict(setup.os.environ, {}), \
                     contextlib.redirect_stdout(io.StringIO()):
-                setup.build_shape_engine(shape, gpu, hip, 13, True)
+                out = setup.build_shape_engine(shape, gpu, hip, 13, True)
+                self.meta = __import__("json").loads((out / "BUILD.json").read_text(encoding="utf-8"))
         return cmds[0], tools
+
+    def test_qwen4_q4_lite_is_built_from_its_own_project_for_the_amd_igpu(self):
+        cfg, _ = self.build(setup.qwen4_family.SHAPE, {"arch": "gfx1150:sramecc-:xnack-"}, hip=True)
+        self.assertTrue(cfg[cfg.index("-S") + 1].endswith(str(Path("src") / "q4lite")))
+        for d in ("-DQ4LITE_HIP=ON", "-DQ4LITE_HIP_ARCH=gfx1150", "-DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++", "-DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm",
+                  "-DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1"):
+            self.assertIn(d, cfg)
+        self.assertNotIn("-DSTRATA_ENABLE_HIP=ON", cfg)
+        self.assertEqual((self.meta["entrypoint"], self.meta["backend"], self.meta["lib_dirs"]), ("strata-q4-lite", "hip", ["/opt/rocm/lib"]))
+
+    def test_qwen4_q4_lite_on_nvidia_gets_the_cards_archs(self):
+        cfg, _ = self.build(setup.qwen4_family.SHAPE, {"arch": 86, "archs": [86]}, cards=[card(0, 86)])
+        self.assertIn("-DQ4LITE_CUDA_ARCH=86", cfg)
+        self.assertIn(f"-DCMAKE_CUDA_COMPILER={NVCC}", cfg)
+        self.assertNotIn("-DQ4LITE_HIP=ON", cfg)
 
     def test_inkling_is_built_for_the_card_in_the_pc(self):
         cfg, tools = self.build(shape_engine.INKLING_SHAPE, {"arch": 86, "archs": [86]}, cards=[card(0, 86)])

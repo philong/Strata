@@ -14,6 +14,8 @@ marked ESTIMATE so a lane that measures can change one line.
 
 from __future__ import annotations
 
+import os
+
 GIB = 1 << 30
 GIB_TO_GB = 1.073741824
 
@@ -651,6 +653,20 @@ ENGINE_PICK = (
 )
 #: not offered: the smaller 780M / 890M class iGPUs (gfx1103 / gfx1150 / gfx1152); Strix Halo (gfx1151) is in ENGINE_PICK above
 NOT_OFFERED_GFX = ("gfx1103", "gfx1150", "gfx1152")
+#: Developer opt-in: STRATA_QWEN4_GFX1150=1 offers Qwen4-35B-A3B on the Radeon 890M / 880M (Ryzen AI 300, Strix Point, gfx1150) as an unverified unified-memory card.  The engine is
+#: built for gfx1150 (engine/cmake/hip_backend.cmake) but this model was never run there.  Without the variable nothing changes: gfx1150 stays in NOT_OFFERED_GFX.
+QWEN4_GFX1150_ENV = "STRATA_QWEN4_GFX1150"
+GFX1150_ROW = {"key": "strix_point", "label": "AMD Radeon 890M / 880M (Strix Point)", "backend": "hip", "gfx": ("gfx1150",), "level": "unverified", "unified": True}
+
+
+def gfx1150_opt_in() -> bool:
+    """Is the developer opt-in for Qwen4-35B-A3B on gfx1150 set (STRATA_QWEN4_GFX1150=1)?  Read at each call, so a test or a launch can set it late."""
+    return os.environ.get(QWEN4_GFX1150_ENV, "") == "1"
+
+
+def not_offered_gfx() -> tuple:
+    """NOT_OFFERED_GFX, less gfx1150 when the developer opt-in is set."""
+    return tuple(g for g in NOT_OFFERED_GFX if not (g == "gfx1150" and gfx1150_opt_in()))
 
 
 def engine_pick(backend: str | None, arch=None) -> dict:
@@ -665,9 +681,9 @@ def engine_pick(backend: str | None, arch=None) -> dict:
         return {**row, "supported": True, "words": _level_words(row, str(arch or "sycl"))}
     if be == "hip":
         name = str(arch or "").split(":")[0].lower()
-        if name in NOT_OFFERED_GFX:
+        if name in not_offered_gfx():
             return {"key": "", "backend": "hip", "level": "unsupported", "supported": False, "words": f"{name}: smaller integrated Radeon cards are not offered Qwen4-35B-A3B in this release"}
-        for r in ENGINE_PICK:
+        for r in ENGINE_PICK + ((GFX1150_ROW,) if gfx1150_opt_in() else ()):
             if r["backend"] == "hip" and name in r["gfx"]:
                 return {**r, "supported": True, "words": _level_words(r, name)}
         return {"key": "", "backend": "hip", "level": "unsupported", "supported": False, "words": f"{name or 'this AMD card'}: no engine build for it (RDNA 2, 3, Strix Halo and 4 cards only)"}

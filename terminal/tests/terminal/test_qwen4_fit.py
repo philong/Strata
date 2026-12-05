@@ -228,8 +228,21 @@ class EnginePick(unittest.TestCase):
         self.assertEqual((strix["key"], strix["level"], strix["unified"], strix["supported"]), ("strix", "tested", True, True))
         intel = T.engine_pick("sycl")
         self.assertEqual((intel["key"], intel["level"], intel["supported"]), ("intel", "tested", True))
-        for gfx in ("gfx1152", "gfx1150", "gfx1103", "gfx906", ""):
-            self.assertFalse(T.engine_pick("hip", gfx)["supported"], gfx)
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop(T.QWEN4_GFX1150_ENV, None)
+            for gfx in ("gfx1152", "gfx1150", "gfx1103", "gfx906", ""):
+                self.assertFalse(T.engine_pick("hip", gfx)["supported"], gfx)
+
+    def test_gfx1150_is_offered_only_with_the_developer_opt_in(self):
+        with mock.patch.dict(os.environ, {T.QWEN4_GFX1150_ENV: "1"}):
+            sp = T.engine_pick("hip", "gfx1150:sramecc-:xnack-")
+            self.assertEqual((sp["key"], sp["level"], sp["unified"], sp["supported"]), ("strix_point", "unverified", True, True))
+            self.assertNotIn("gfx1150", T.not_offered_gfx())
+            for gfx in ("gfx1152", "gfx1103"):                                  # the opt-in is for gfx1150 only
+                self.assertFalse(T.engine_pick("hip", gfx)["supported"], gfx)
+        with mock.patch.dict(os.environ, {T.QWEN4_GFX1150_ENV: "0"}):
+            self.assertFalse(T.engine_pick("hip", "gfx1150")["supported"])
+            self.assertEqual(T.not_offered_gfx(), T.NOT_OFFERED_GFX)
 
     def test_the_mac(self):
         self.assertTrue(T.engine_pick("metal")["supported"])

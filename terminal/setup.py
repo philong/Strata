@@ -10331,12 +10331,13 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
     Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
     from strata_control import shape_engine
-    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, qwen4_family.SHAPE):
         return None
     src = engine_src()
+    hip_lib_dirs_q4: list = []
     if not (src / "CMakeLists.txt").is_file():
         fail(f"cannot compile {shape} locally: engine source not found at {src}")
-    exe_name = shape_engine.exe_name(shape)
+    exe_name = qwen4_family.STRATA_EXE if shape == qwen4_family.SHAPE else shape_engine.exe_name(shape)
     out_dir = home() / f"engine-{shape}"
     out_dir.mkdir(parents=True, exist_ok=True)
     build_dir = src / f"build-{shape}"
@@ -10347,7 +10348,25 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     cfg_cmd = [cmake, "-S", str(src), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
     if ninja:
         cfg_cmd += ["-G", "Ninja"]
-    if shape == shape_engine.HY4_SHAPE:
+    if shape == qwen4_family.SHAPE:
+        # Qwen4-35B-A3B's .strata builds run on the standalone host strata-q4-lite: its own CMake project (engine/src/q4lite), configured the way
+        # tools/packaging/build_hip_linux.sh / build_cuda_linux.sh do with SHAPE=q4_lite.  Only that program is built: the GGUF build's `strata` is not.
+        cfg_cmd[2] = str(src / "src" / "q4lite")
+        cfg_cmd += ["-DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1"]
+        if hip:                                        # ROCm found the way build_engine_hip finds it (a system ROCm or the TheRock wheels)
+            archs = sorted({str(x).split(":")[0] for x in (gpu.get("archs") or [gpu.get("arch")]) if x})
+            root, dirs = rocm_root(archs)
+            hip_lib_dirs_q4 = dirs
+            libs = [str(Path(d).parent) for d in dirs[1:]]
+            os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr", "ROCM_PATH": str(root), "HIP_PATH": str(root)})
+            os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(rocm_clang(root).parent), os.environ.get("PATH", "")])
+            cfg_cmd += ["-DQ4LITE_HIP=ON", f"-DQ4LITE_HIP_ARCH={';'.join(archs)}", f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}",
+                        f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}", "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs])]
+        else:
+            archs = local_build_archs(gpu.get("archs", [gpu["arch"]]), gpus())
+            cfg_cmd += [f"-DQ4LITE_CUDA_ARCH={';'.join(str(x) for x in archs)}", *shape_engine_cuda_defs(gpu, cuda_tk, yes)[1:]]
+        target = qwen4_family.STRATA_PROGRAM
+    elif shape == shape_engine.HY4_SHAPE:
         cfg_cmd += ["-DSTRATA_BUILD_HY4=ON", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         if hip:
             cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]
@@ -10373,7 +10392,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     built = None
     for cand in (build_dir / exe_name, build_dir / "Release" / exe_name,
                  build_dir / "src" / "inkling2" / exe_name, build_dir / "src" / "inkling2" / "Release" / exe_name,
-                 build_dir / "src" / "ling32" / exe_name, build_dir / "src" / "ling32" / "Release" / exe_name):
+                 build_dir / "src" / "ling32" / exe_name, build_dir / "src" / "ling32" / "Release" / exe_name):          # q4_lite: build_dir / exe_name
         if cand.is_file():
             built = cand
             break
@@ -10384,7 +10403,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     if not WIN:
         dst.chmod(dst.stat().st_mode | 0o755)
     meta = {"version": "local", "backend": "hip" if hip else ("metal" if sys.platform == "darwin" else "cuda"),
-            "source": "local", "shape": shape, "entrypoint": exe_name}
+            "source": "local", "shape": shape, "entrypoint": exe_name, **({"lib_dirs": hip_lib_dirs_q4} if hip_lib_dirs_q4 else {})}
     (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     ok(f"built {target} locally: {dst}")
     return out_dir
@@ -10397,13 +10416,13 @@ def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
     llama = llama_cpp_if_here()
     if getattr(a, "build", False) and not CONTROL:
         from strata_control import shape_engine
-        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, qwen4_family.SHAPE):
             eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
             if eng is not None:
-                exe_path = eng / shape_engine.exe_name(shape)
+                exe_path = eng / (qwen4_family.STRATA_EXE if shape == qwen4_family.SHAPE else shape_engine.exe_name(shape))
                 SHAPE_ENGINE["local_exe"] = str(exe_path)
                 meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
-                lib_dirs = cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else []
+                lib_dirs = cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else list(meta.get("lib_dirs") or [])
                 return llama, eng, meta, lib_dirs, gpu, "none"
     found = shape_engine_fetch(a)
     if found is None:
@@ -13241,11 +13260,11 @@ def qwen4_engine_result(a, gpu, hip, amd, cuda_tk):
 
 def qwen4_pick_engine(a, gpu, hip, backend: str) -> None:
     """The engine-pick table (strata_control/qwen4_fit.py ENGINE_PICK) for this card: says plainly how far Qwen4-35B-A3B was run on it.  Smaller iGPUs in NOT_OFFERED_GFX stop here with one
-    sentence; any card with an engine build that is not yet tested is a warning, never a refusal."""
+    sentence (gfx1150 passes with STRATA_QWEN4_GFX1150=1, as an unverified card); any card with an engine build that is not yet tested is a warning, never a refusal."""
     eff_backend = "sycl" if getattr(a, "backend", None) == "sycl" else backend
     arch = (gpu or {}).get("arch")
     pick = qwen4_fit.engine_pick(eff_backend, arch)
-    if eff_backend == "hip" and str(arch or "").split(":")[0].lower() in qwen4_fit.NOT_OFFERED_GFX:
+    if eff_backend == "hip" and str(arch or "").split(":")[0].lower() in qwen4_fit.not_offered_gfx():
         fail(pick["words"], "choose another model, or use a PC with an NVIDIA card, Intel Arc card, Strix Halo or a discrete Radeon card (RX 6000, 7000 or 9000 series)")
     if pick["level"] != "tested":
         warn(pick["words"])

@@ -251,6 +251,14 @@ class Choices(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 setup.qwen4_pick_engine(ns(), {"arch": "gfx1103"}, True, "hip")         # 780M iGPU remains in NOT_OFFERED_GFX
             self.assertIn("not offered", fail.call_args[0][0])
+        with mock.patch.dict(os.environ, {}), mock.patch.object(setup, "fail", side_effect=SystemExit(1)):
+            os.environ.pop(qwen4_fit.QWEN4_GFX1150_ENV, None)
+            with self.assertRaises(SystemExit):
+                setup.qwen4_pick_engine(ns(), {"arch": "gfx1150"}, True, "hip")         # 890M: not offered by default
+        with mock.patch.dict(os.environ, {qwen4_fit.QWEN4_GFX1150_ENV: "1"}), mock.patch.object(setup, "warn") as warn, mock.patch.object(setup, "fail") as fail:
+            setup.qwen4_pick_engine(ns(), {"arch": "gfx1150"}, True, "hip")             # STRATA_QWEN4_GFX1150=1: offered, one "not run with this model yet" warning
+            self.assertFalse(fail.called)
+            self.assertIn("not run with this model yet", warn.call_args[0][0])
 
     def test_pascal_volta_use_the_cuda_12_engine_without_the_opt_in(self):
         found = [{"index": 0, "arch": "61", "name": "GTX 1070 Ti", "vram_gb": 8.0}, {"index": 1, "arch": "70", "name": "Tesla V100", "vram_gb": 32.0}]
