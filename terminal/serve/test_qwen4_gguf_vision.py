@@ -98,12 +98,29 @@ class SevenNineOhFive(unittest.TestCase):
         self.assertTrue(K.has_vision_block({"vision": SECTION}))
 
 
+
+class StandaloneEngineAdvertisesPictures(unittest.TestCase):
+    """Qwen4 on strata-q4-lite reads pictures in the engine (INFO images=1): /v1/models and the web page must say so, as for Ling-3.2-Air."""
+
+    def svc(self, images, q4s=True):
+        from types import SimpleNamespace
+        return SimpleNamespace(vision=None, hy4=False, inkling=False, ling32=False, q4s=q4s, engine=SimpleNamespace(info={"images": images}))
+
+    def test_images_1_is_vision(self):
+        self.assertTrue(server.Service.has_vision(self.svc(1)))
+
+    def test_no_images_or_not_q4s_is_not(self):
+        self.assertFalse(server.Service.has_vision(self.svc(0)))
+        self.assertFalse(server.Service.has_vision(self.svc(1, q4s=False)))
+
+
 _PATCHES = []
 
 
 def setUpModule():
     # the fixtures name files that are not on this disk (C:/m/...): the optional parts and the prepared files count as whole here; test_qwen4_missing_files.py covers the missing case
-    for p in (mock.patch.object(F, "mtp_files_missing", return_value=None), mock.patch.object(K, "mmproj_gone", return_value=False), mock.patch.object(F, "required_files_missing", return_value=[])):
+    for p in (mock.patch.object(F, "mtp_files_missing", return_value=None), mock.patch.object(K, "mmproj_gone", return_value=False), mock.patch.object(F, "required_files_missing", return_value=[]),
+              mock.patch.object(F, "local_engine_exe", return_value=None)):          # a developer's own `setup --build` engine would answer for the engine here
         p.start()
         _PATCHES.append(p)
 

@@ -1142,7 +1142,59 @@ def strata_parallel_ready(backend=None, *, env: dict | None = None, archs=None) 
 def strata_vision_ready() -> bool:
     """Does the standalone strata-q4-lite read pictures (`--vision Vision.strata`)?  The table's word (a development engine) or the installed engine's version (ENGINE_FEATURE_MIN["vision"]): the released
     engines exit 2 on `--vision`, so they read none and a start passes none (the person is told once).  The host's tables stay False: the app learns it from the Control."""
-    return bool(STRATA_BUILD_FLAG_READY.get("vision")) or engine_has("vision")
+    return bool(STRATA_BUILD_FLAG_READY.get("vision")) or engine_has("vision") or local_engine_feature("vision")
+
+
+_LOCAL_FEATURES: dict = {}
+
+
+def local_engine_exe(home: Path | None = None) -> Path | None:
+    """The strata-q4-lite that `setup --build` compiled here (<home>/engine-q4_lite, BUILD.json source "local"), None when there is none.  It is not an installed component, so
+    installed_engine_version() never sees it.  `home`: the install folder (STRATA_INSTALL_DIR in the Control, else the folder that holds setup.py)."""
+    if home is None:
+        env = os.environ.get("STRATA_INSTALL_DIR")
+        home = Path(env) if env else Path(__file__).resolve().parent.parent
+    d = Path(home) / f"engine-{SHAPE}"
+    try:
+        meta = json.loads((d / "BUILD.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    exe = d / STRATA_EXE
+    return exe if meta.get("source") == "local" and exe.is_file() else None
+
+
+def local_engine_feature(feature: str, home: Path | None = None) -> bool:
+    """Does the locally compiled strata-q4-lite say `<feature>=1` in its `--features` line?  False when there is no local build or it cannot be asked (an older engine exits 2).
+    Asked once per program file; the ROCm/CUDA library folders of its BUILD.json go on the library path, as the run config's do."""
+    import subprocess
+    exe = local_engine_exe(home)
+    if exe is None:
+        return False
+    try:
+        st = exe.stat()
+        key = (str(exe), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return False
+    if key not in _LOCAL_FEATURES:
+        found: dict = {}
+        try:
+            meta = json.loads((exe.parent / "BUILD.json").read_text(encoding="utf-8"))
+            from strata_control.childenv import quiet_crash_env
+            env = quiet_crash_env(dict(os.environ))
+            dirs = [d for d in (meta.get("lib_dirs") or []) if Path(d).is_dir()]
+            if dirs:
+                var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+                env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+            done = subprocess.run([str(exe), "--features"], capture_output=True, text=True, errors="replace", timeout=15, env=env, cwd=str(exe.parent))
+            if done.returncode == 0:
+                for line in done.stdout.splitlines():
+                    if line.startswith("features "):
+                        found = dict(p.split("=", 1) for p in line.split()[1:] if "=" in p)
+                        break
+        except (OSError, ValueError, subprocess.SubprocessError):
+            found = {}
+        _LOCAL_FEATURES[key] = found
+    return str(_LOCAL_FEATURES[key].get(feature)) == "1"
 
 
 def parallel_offered(build=None, backend=None, *, env: dict | None = None, archs=None) -> bool:

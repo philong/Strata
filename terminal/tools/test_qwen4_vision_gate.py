@@ -37,8 +37,19 @@ def tearDownModule():
     _Q4LITE_LEGACY.clear()
 
 
-def on_engine(version):
-    return mock.patch.object(q4, "installed_engine_version", lambda components=None: version)
+class on_engine:
+    """The installed engine's version, with no local `--build` engine here (a developer's own build would otherwise answer for it)."""
+    def __init__(self, version):
+        self.patches = (mock.patch.object(q4, "installed_engine_version", lambda components=None: version),
+                        mock.patch.object(q4, "local_engine_exe", lambda home=None: None))
+
+    def __enter__(self):
+        for p in self.patches:
+            p.start()
+
+    def __exit__(self, *exc):
+        for p in self.patches:
+            p.stop()
 
 
 class VisionGate(unittest.TestCase):
@@ -71,6 +82,42 @@ class VisionGate(unittest.TestCase):
             with on_engine(version):
                 self.assertTrue(q4.vision_ready("UD-Q4_K_XL"), version)
                 self.assertTrue(q4.vision_ready("Compact", "metal"), version)         # the Metal converter path: pictures since 0.2.26
+
+
+@unittest.skipIf(sys.platform == "win32", "the stand-in engine is a shell script")
+class LocalBuild(unittest.TestCase):
+    """`setup --build` compiles strata-q4-lite into <home>/engine-q4_lite (BUILD.json source "local"): not an installed component, so its own `--features` line decides."""
+
+    def make(self, home: Path, line: str, source: str = "local") -> None:
+        import json
+        d = home / f"engine-{q4.SHAPE}"
+        d.mkdir(parents=True)
+        (d / "BUILD.json").write_text(json.dumps({"version": "local", "source": source, "shape": q4.SHAPE}), encoding="utf-8")
+        exe = d / q4.STRATA_EXE
+        exe.write_text(f"#!/bin/sh\necho '{line}'\n", encoding="utf-8")
+        exe.chmod(0o755)
+
+    def ready(self, home: Path) -> bool:
+        with mock.patch.object(q4, "installed_engine_version", lambda components=None: None), \
+             mock.patch.dict("os.environ", {"STRATA_INSTALL_DIR": str(home)}):
+            return q4.strata_vision_ready() and all(q4.vision_ready(b, "hip") for b in q4.BUILDS)
+
+    def test_a_local_engine_that_reads_pictures(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            self.make(Path(t), "features vision=1 mtp=1 version=0.1.78")
+            self.assertTrue(self.ready(Path(t)))
+
+    def test_a_local_engine_without_pictures_and_no_local_engine(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            self.make(Path(t), "features vision=0 mtp=1")
+            self.assertFalse(self.ready(Path(t)))
+        with tempfile.TemporaryDirectory() as t:
+            self.assertFalse(self.ready(Path(t)))
+        with tempfile.TemporaryDirectory() as t:                                    # an engine fetched from the feed, not compiled here: its version decides, not this probe
+            self.make(Path(t), "features vision=1", source="feed")
+            self.assertFalse(self.ready(Path(t)))
 
 
 if __name__ == "__main__":
