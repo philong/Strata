@@ -328,7 +328,8 @@ class StrataFlagsComing(unittest.TestCase):
     """A .strata build while the engine takes no --mtp, --vision or --loop: serve never passes them (the engine exits 2 on an unknown flag), with one line each."""
 
     def test_the_sidecar_key_and_the_vision_flag_are_ignored(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False, "vision": False}):      # (an engine package from before the draft layer and the picture reader: the older behaviour)
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False, "vision": False}), \
+                mock.patch.object(F, "local_engine_feature", return_value=False):      # (an engine package from before the draft layer and the picture reader: the older behaviour; a --build engine in this checkout is not asked)
             mtp = Path(d) / F.MTP_FILE
             mtp.write_bytes(b"m")
             cfg = dict(HIP_CFG, **{F.MTP_CONFIG_KEY: str(mtp), F.MTP_MODE_KEY: "auto"})

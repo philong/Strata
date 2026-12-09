@@ -51,6 +51,26 @@ def _no_language_of_the_box():
         yield
 
 
+@_pytest.fixture(autouse=True)
+def _no_local_build_of_this_checkout():
+    """strata_control/qwen4_family.local_engine_exe() looks for a `setup --build` strata-q4-lite next to the code (<terminal>/engine-q4_lite) when STRATA_INSTALL_DIR is not set. A developer's
+    own build there would answer for the engine in every Qwen4 test (pictures on, --vision in the start). Without STRATA_INSTALL_DIR a test sees no local build; the tests of the rule set it."""
+    try:
+        from unittest import mock
+        from strata_control import qwen4_family
+    except ImportError:
+        yield
+        return
+    real = qwen4_family.local_engine_exe
+
+    def guarded(home=None):
+        if home is None and not os.environ.get("STRATA_INSTALL_DIR"):
+            return None
+        return real(home)
+    with mock.patch.object(qwen4_family, "local_engine_exe", guarded):
+        yield
+
+
 # serve/winjob.py keeps the real subprocess.Popen class at its first import (`_REAL_POPEN`, to tell a test's stand-in from a real child). A test that replaces
 # subprocess.Popen and is the first to import it (which test comes first depends on how `tools/check --shard` splits the files) left it a Mock, and every later
 # start_contained() call failed with "isinstance() arg 2 must be a type" (Windows shard 3/4 of INT-0217). Import it here, before any test runs.
