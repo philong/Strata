@@ -45,10 +45,12 @@ class ShapeEngineBuild(unittest.TestCase):
                 if "--build" in cmd:                   # the compile: leave the executable where the build puts it
                     if program == setup.qwen4_family.GGUF_PROGRAM:
                         exe = src / f"build-{shape}-gguf" / setup.qwen4_family.EXE
+                    elif shape == shape_engine.NEMOCHONK_SHAPE and not hip:
+                        exe = src / f"build-{shape}" / ("ncx.exe" if setup.WIN else "ncx")
                     else:
                         exe = src / f"build-{shape}" / (setup.qwen4_family.STRATA_EXE if shape == setup.qwen4_family.SHAPE else shape_engine.exe_name(shape))
                     exe.parent.mkdir(parents=True, exist_ok=True)
-                    exe.write_text("", encoding="utf-8")
+                    exe.write_text("built-ncx", encoding="utf-8")
 
             with mock.patch.object(setup, "engine_src", return_value=src), \
                     mock.patch.object(setup, "home", return_value=home), \
@@ -63,8 +65,26 @@ class ShapeEngineBuild(unittest.TestCase):
                     mock.patch.dict(setup.os.environ, {}), \
                     contextlib.redirect_stdout(io.StringIO()):
                 out = setup.build_shape_engine(shape, gpu, hip, 13, True, program=program)
+                self.cmds = cmds
                 self.meta = __import__("json").loads((out / "BUILD.json").read_text(encoding="utf-8"))
         return cmds[0], tools
+
+    def test_nemochonk_hip_is_built_from_its_hip_project(self):
+        cfg, tools = self.build(shape_engine.NEMOCHONK_SHAPE, {"arch": "gfx1201:sramecc-:xnack-"}, hip=True)
+        self.assertTrue(cfg[cfg.index("-S") + 1].endswith(str(Path("src") / "nemochonk" / "hip")))
+        for d in ("-DNC_HIP_ARCH=gfx1201", "-DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++", "-DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm"):
+            self.assertIn(d, cfg)
+        self.assertIn("ncx", self.cmds[1])
+        self.assertEqual((self.meta["entrypoint"], self.meta["backend"], self.meta["lib_dirs"]), ("strata-nemochonk", "hip", ["/opt/rocm/lib"]))
+        tools.assert_not_called()
+
+    def test_nemochonk_cuda_builds_ncx_for_the_cards(self):
+        cfg, _ = self.build(shape_engine.NEMOCHONK_SHAPE, {"arch": 86, "archs": [86]}, cards=[card(0, 86)])
+        self.assertTrue(cfg[cfg.index("-S") + 1].endswith(str(Path("src") / "nemochonk")))
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=86", cfg)
+        self.assertIn(f"-DCMAKE_CUDA_COMPILER={NVCC}", cfg)
+        self.assertIn("ncx", self.cmds[1])
+        self.assertEqual((self.meta["entrypoint"], self.meta["backend"]), ("strata-nemochonk", "cuda"))
 
     def test_qwen4_q4_lite_is_built_from_its_own_project_for_the_amd_igpu(self):
         cfg, _ = self.build(setup.qwen4_family.SHAPE, {"arch": "gfx1150:sramecc-:xnack-"}, hip=True)
@@ -157,6 +177,24 @@ class Qwen4BuildProgram(unittest.TestCase):
     def test_strata_build_runs_on_strata_q4_lite(self):
         F = setup.qwen4_family
         self.assertEqual(self.step(F.STRATA_PROGRAM), (F.STRATA_PROGRAM, F.STRATA_EXE))
+
+    def test_nemochonk_build_uses_local_exe_and_hip_lib_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = Path(tmp)
+            (eng / "BUILD.json").write_text('{"source": "local", "lib_dirs": ["/opt/rocm/lib"]}', encoding="utf-8")
+            setup.SHAPE_ENGINE.clear()
+            setup.SHAPE_ENGINE["shape"] = shape_engine.NEMOCHONK_SHAPE
+            a = mock.Mock(build=True, yes=True)
+            try:
+                with mock.patch.object(setup, "CONTROL", False), mock.patch.object(setup, "llama_cpp_if_here", return_value=None), \
+                        mock.patch.object(setup.sys, "platform", "linux"), \
+                        mock.patch.object(setup, "build_shape_engine", return_value=eng) as built:
+                    _, out_eng, _, lib_dirs, _, _ = setup.shape_engine_step(a, {"arch": "gfx1201"}, "none", hip=True)
+                    self.assertEqual(built.call_args.args[0], shape_engine.NEMOCHONK_SHAPE)
+                    self.assertEqual(Path(setup.engine_exe(out_eng)).name, shape_engine.exe_name(shape_engine.NEMOCHONK_SHAPE))
+                    self.assertEqual(lib_dirs, ["/opt/rocm/lib"])
+            finally:
+                setup.SHAPE_ENGINE.clear()
 
 
 if __name__ == "__main__":
