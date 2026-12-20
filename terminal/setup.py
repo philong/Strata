@@ -11712,16 +11712,18 @@ def shape_engine_cuda_defs(gpu: dict, toolkit, yes: bool) -> list:
 
 
 def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
-    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`, `q4_lite` -> `strata`) locally from `engine/` when `--build` is passed (#6588).
+    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`, `nemochonk` -> `strata-nemochonk`, `q4_lite` -> `strata`) locally from `engine/` when `--build` is passed (#6588).
     Qwen4-35B-A3B runs every build on `strata` at -DSTRATA_GEOMETRY=q4_lite (the GGUF builds, and since 0.2.34 the .strata tiers on the main route); a Mac is not
     compiled here (it runs `strata` from the feed's Metal engine).  Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
     from strata_control import shape_engine
-    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, qwen4_family.SHAPE):
+    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, shape_engine.NEMOCHONK_SHAPE, qwen4_family.SHAPE):
+        return None
+    if shape == shape_engine.NEMOCHONK_SHAPE and sys.platform == "darwin":
         return None
     if shape == qwen4_family.SHAPE and sys.platform == "darwin":
         return None
     src = engine_src()
-    hip_lib_dirs_q4: list = []
+    hip_lib_dirs: list = []
     if not (src / "CMakeLists.txt").is_file():
         fail(f"cannot compile {shape} locally: engine source not found at {src}")
     q4_gguf = shape == qwen4_family.SHAPE
@@ -11732,10 +11734,10 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     cmake = shutil.which("cmake")
     if not cmake:
         fail("cmake is required to compile with --build", "install cmake and ninja, or run without --build to download a prebuilt engine")
-    ninja = shutil.which("ninja")
+    ninja = shutil.which("ninja") or shutil.which("ninja", path=str(Path(sys.executable).parent))
     cfg_cmd = [cmake, "-S", str(src), "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release"]
     if ninja:
-        cfg_cmd += ["-G", "Ninja"]
+        cfg_cmd += ["-G", "Ninja", *forward_slash_defs([f"-DCMAKE_MAKE_PROGRAM={ninja}"])]
     if q4_gguf:
         # Qwen4-35B-A3B runs on the Strata engine program `strata` built for the q4_lite geometry: the first half of
         # tools/packaging/build_hip_linux.sh / build_cuda_linux.sh with SHAPE=q4_lite (no package holds strata-q4-lite since 0.2.34).
@@ -11745,7 +11747,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         if hip:
             archs = sorted({str(x).split(":")[0] for x in (gpu.get("archs") or [gpu.get("arch")]) if x})
             root, dirs = rocm_root(archs)
-            hip_lib_dirs_q4 = dirs
+            hip_lib_dirs = dirs
             libs = [str(Path(d).parent) for d in dirs[1:]]
             bitcode = next((p for p in (root / "lib" / "llvm" / "amdgcn" / "bitcode", root / "amdgcn" / "bitcode") if p.is_dir()), root / "amdgcn" / "bitcode")
             os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr", "ROCM_PATH": str(root), "HIP_PATH": str(root)})
@@ -11756,6 +11758,24 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         else:
             cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
         target = qwen4_family.GGUF_PROGRAM
+    elif shape == shape_engine.NEMOCHONK_SHAPE:
+        # NemoChonk-Nano-95B-A7B's .strata packs run on the `ncx` runtime (shipped as strata-nemochonk).
+        # HIP has its own standalone CMake project (engine/src/nemochonk/hip, OUTPUT_NAME strata-nemochonk);
+        # CUDA builds `ncx` from engine/src/nemochonk and copies it under strata-nemochonk.
+        if hip:
+            cfg_cmd[2] = str(src / "src" / "nemochonk" / "hip")
+            archs = sorted({str(x).split(":")[0] for x in (gpu.get("archs") or [gpu.get("arch")]) if x})
+            root, dirs = rocm_root(archs)
+            hip_lib_dirs = dirs
+            libs = [str(Path(d).parent) for d in dirs[1:]]
+            os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr", "ROCM_PATH": str(root), "HIP_PATH": str(root)})
+            os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(rocm_clang(root).parent), os.environ.get("PATH", "")])
+            cfg_cmd += [f"-DNC_HIP_ARCH={';'.join(archs)}", f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}",
+                        f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}", "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs])]
+        else:
+            cfg_cmd[2] = str(src / "src" / "nemochonk")
+            cfg_cmd += [*shape_engine_cuda_defs(gpu, cuda_tk, yes)]
+        target = "ncx"
     elif shape == shape_engine.HY4_SHAPE:
         cfg_cmd += ["-DSTRATA_BUILD_HY4=ON", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         if hip:
@@ -11779,10 +11799,13 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     say(f"  compiling {target} locally (--build) in {build_dir} ...")
     run(cfg_cmd)
     run([cmake, "--build", str(build_dir), "--target", target, "--config", "Release"])
+    ncx_bin = "ncx.exe" if WIN else "ncx"
+    cands = ((build_dir / ncx_bin, build_dir / "Release" / ncx_bin) if (shape == shape_engine.NEMOCHONK_SHAPE and not hip) else ()) + (
+        build_dir / exe_name, build_dir / "Release" / exe_name,
+        build_dir / "src" / "inkling2" / exe_name, build_dir / "src" / "inkling2" / "Release" / exe_name,
+        build_dir / "src" / "ling32" / exe_name, build_dir / "src" / "ling32" / "Release" / exe_name)          # q4_lite: build_dir / exe_name
     built = None
-    for cand in (build_dir / exe_name, build_dir / "Release" / exe_name,
-                 build_dir / "src" / "inkling2" / exe_name, build_dir / "src" / "inkling2" / "Release" / exe_name,
-                 build_dir / "src" / "ling32" / exe_name, build_dir / "src" / "ling32" / "Release" / exe_name):
+    for cand in cands:
         if cand.is_file():
             built = cand
             break
@@ -11790,8 +11813,8 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         fail(f"local build of {target} finished but {exe_name} was not found in {build_dir}")
     if q4_gguf:                                        # tools/packaging/shape_build.sh's shape_check: the program must say it is built for this geometry
         env = dict(os.environ)
-        if hip_lib_dirs_q4:
-            env["LD_LIBRARY_PATH"] = os.pathsep.join([*hip_lib_dirs_q4, env.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep)
+        if hip_lib_dirs:
+            env["LD_LIBRARY_PATH"] = os.pathsep.join([*hip_lib_dirs, env.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep)
         named = subprocess.run([str(built), "--geometry"], capture_output=True, text=True, errors="replace", timeout=60, env=env).stdout.strip().splitlines()
         if not named or named[0].strip() != shape:
             fail(f"the {target} built in {build_dir} says --geometry {named[0].strip() if named else '(nothing)'!r}, not {shape!r}", f"delete {build_dir} and run this again")
@@ -11801,7 +11824,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         dst.chmod(dst.stat().st_mode | 0o755)
     meta = {"version": "local", "backend": "hip" if hip else ("metal" if sys.platform == "darwin" else "cuda"),
             "source": "local", "shape": shape, "entrypoint": exe_name,
-            **({"lib_dirs": hip_lib_dirs_q4} if hip_lib_dirs_q4 else {})}
+            **({"lib_dirs": hip_lib_dirs} if hip_lib_dirs else {})}
     (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     ok(f"built {target} locally: {dst}")
     return out_dir
@@ -11809,12 +11832,12 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
 
 def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None, amd=None):
     """Step 4 for a model that runs on the engine of its own shape (a Qwen4 model whose geometry is not Flash-Next's: strata_control/shape_engine.py). That engine is a
-    separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4` / `strata-inkling` locally (#6588)."""
+    separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4` / `strata-inkling` / `strata-nemochonk` locally (#6588)."""
     shape = SHAPE_ENGINE["shape"]
     llama = llama_cpp_if_here()
     if getattr(a, "build", False) and not CONTROL:
         from strata_control import shape_engine
-        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, qwen4_family.SHAPE):
+        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, shape_engine.NEMOCHONK_SHAPE, qwen4_family.SHAPE):
             eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
             if eng is not None:
                 exe_path = eng / (qwen4_family.EXE if shape == qwen4_family.SHAPE else shape_engine.exe_name(shape))
