@@ -27,7 +27,7 @@ def card(index, arch, vram=24.0):
 
 
 class ShapeEngineBuild(unittest.TestCase):
-    def build(self, shape, gpu, *, hip=False, cards=(), nvcc=NVCC):
+    def build(self, shape, gpu, *, hip=False, cards=(), nvcc=NVCC, geometry="q4_lite"):
         """build_shape_engine with the commands recorded instead of run; returns (the CMake configure command, the install_build_tools mock)."""
         tools = mock.Mock(return_value=(nvcc, None))
         cmds = []
@@ -40,7 +40,10 @@ class ShapeEngineBuild(unittest.TestCase):
             def fake_run(cmd, *args, **kw):
                 cmds.append([str(c) for c in cmd])
                 if "--build" in cmd:                   # the compile: leave the executable where the build puts it
-                    exe = src / f"build-{shape}" / shape_engine.exe_name(shape)
+                    if shape == setup.qwen4_family.SHAPE:
+                        exe = src / f"build-{shape}-gguf" / setup.qwen4_family.EXE
+                    else:
+                        exe = src / f"build-{shape}" / shape_engine.exe_name(shape)
                     exe.parent.mkdir(parents=True, exist_ok=True)
                     exe.write_text("", encoding="utf-8")
 
@@ -51,9 +54,41 @@ class ShapeEngineBuild(unittest.TestCase):
                     mock.patch.object(setup, "install_build_tools", tools), \
                     mock.patch.object(setup.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
                     mock.patch.object(setup.sys, "platform", "linux"), \
+                    mock.patch.object(setup, "rocm_root", return_value=(Path("/opt/rocm"), ["/opt/rocm/lib"])), \
+                    mock.patch.object(setup, "rocm_clang", return_value=Path("/opt/rocm/llvm/bin/clang++")), \
+                    mock.patch.object(setup.subprocess, "run", return_value=mock.Mock(stdout=f"{geometry}\n", returncode=0)), \
+                    mock.patch.dict(setup.os.environ, {}), \
                     contextlib.redirect_stdout(io.StringIO()):
-                setup.build_shape_engine(shape, gpu, hip, 13, True)
+                out = setup.build_shape_engine(shape, gpu, hip, 13, True)
+                self.meta = __import__("json").loads((out / "BUILD.json").read_text(encoding="utf-8"))
         return cmds[0], tools
+
+    def test_qwen4_compiles_strata_for_the_q4_lite_geometry(self):
+        """Qwen4-35B-A3B runs every build on `strata` at -DSTRATA_GEOMETRY=q4_lite: no package holds strata-q4-lite since 0.2.34, and it cannot read a GGUF build ("unknown option --pack")."""
+        cfg, _ = self.build(setup.qwen4_family.SHAPE, {"arch": "gfx1150:sramecc-:xnack-"}, hip=True)
+        self.assertFalse(cfg[cfg.index("-S") + 1].endswith("q4lite"))
+        self.assertTrue(cfg[cfg.index("-B") + 1].endswith("build-q4_lite-gguf"))
+        for d in ("-DSTRATA_GEOMETRY=q4_lite", "-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DCMAKE_HIP_ARCHITECTURES=gfx1150",
+                  "-DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++", "-DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm"):
+            self.assertIn(d, cfg)
+        self.assertFalse([d for d in cfg if d.startswith("-DQ4LITE") or "STRATA_GGUF_MAIN_DISABLED" in d])
+        self.assertEqual((self.meta["entrypoint"], self.meta["lib_dirs"]), ("strata", ["/opt/rocm/lib"]))
+
+    def test_qwen4_on_nvidia_compiles_strata_for_the_cards_in_the_pc(self):
+        cfg, _ = self.build(setup.qwen4_family.SHAPE, {"arch": 86, "archs": [86]}, cards=[card(0, 86)])
+        for d in ("-DSTRATA_GEOMETRY=q4_lite", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", "-DCMAKE_CUDA_ARCHITECTURES=86", f"-DCMAKE_CUDA_COMPILER={NVCC}"):
+            self.assertIn(d, cfg)
+        self.assertFalse([d for d in cfg if d.startswith("-DQ4LITE")])
+        self.assertEqual((self.meta["entrypoint"], self.meta["backend"]), ("strata", "cuda"))
+
+    def test_qwen4_build_of_another_geometry_stops(self):
+        with self.assertRaises(SystemExit):
+            self.build(setup.qwen4_family.SHAPE, {"arch": "gfx1150"}, hip=True, geometry="flash_next")
+
+    def test_qwen4_is_not_compiled_on_a_mac(self):
+        """A Mac runs Qwen4 on `strata` from the feed's Metal engine: --build leaves it to the download, as before."""
+        with mock.patch.object(setup.sys, "platform", "darwin"):
+            self.assertIsNone(setup.build_shape_engine(setup.qwen4_family.SHAPE, {"arch": "metal"}, False, None, True))
 
     def test_inkling_is_built_for_the_card_in_the_pc(self):
         cfg, tools = self.build(shape_engine.INKLING_SHAPE, {"arch": 86, "archs": [86]}, cards=[card(0, 86)])
@@ -83,6 +118,28 @@ class ShapeEngineBuild(unittest.TestCase):
             cfg, tools = self.build(shape, {"arch": 86, "archs": [86]}, hip=True)
             self.assertFalse([d for d in cfg if d.startswith("-DCMAKE_CUDA")], shape)
             tools.assert_not_called()
+
+
+class Qwen4BuildProgram(unittest.TestCase):
+    """setup --build on Qwen4: the run config's exe is `strata`, the program every build runs on (a GGUF build once wrote strata-q4-lite and stopped at "unknown option --pack")."""
+
+    def test_every_build_runs_on_strata(self):
+        F = setup.qwen4_family
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = Path(tmp)
+            (eng / "BUILD.json").write_text('{"source": "local", "lib_dirs": ["/opt/rocm/lib"]}', encoding="utf-8")
+            setup.SHAPE_ENGINE.clear()
+            setup.SHAPE_ENGINE.update({"shape": F.SHAPE})
+            a = mock.Mock(build=True, yes=True)
+            try:
+                with mock.patch.object(setup, "CONTROL", False), mock.patch.object(setup, "llama_cpp_if_here", return_value=None), \
+                        mock.patch.object(setup.sys, "platform", "linux"), \
+                        mock.patch.object(setup, "build_shape_engine", return_value=eng):
+                    _, _, _, lib_dirs, _, _ = setup.shape_engine_step(a, {"arch": "gfx1150"}, "none", hip=True)
+                    self.assertEqual(Path(setup.engine_exe(eng)).name, F.EXE)
+                    self.assertEqual(lib_dirs, ["/opt/rocm/lib"])
+            finally:
+                setup.SHAPE_ENGINE.clear()
 
 
 if __name__ == "__main__":
