@@ -11830,6 +11830,28 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     return out_dir
 
 
+def q4_build_vision_reader(a, eng: Path, gpu: dict, hip: bool) -> str:
+    """The picture reader beside a locally built Qwen4 `strata` (--build), only when pictures are asked (--vision; nothing asked is the card's default, as
+    install_qwen4_main reads it).  Qwen4 looks for it in the engine folder (step 7): without it there, setup said "the picture reader program is not in the
+    engine package yet" and wrote a start with pictures off.  AMD: build_vision_hip (the CPU reader always, the HIP reader for "gpu"); NVIDIA: the CPU reader
+    (build_vision_cpu).  Returns what was asked: "gpu", "cpu" or "none"."""
+    from strata_control import vision_reader
+    asked = getattr(a, "vision_mode", None) or getattr(a, "vision", None)
+    unified = bool(gpu.get("uma") or gpu.get("unified") or gpu.get("unified_gb") or gpu.get("integrated"))
+    want = vision_reader.wanted(asked, gpu.get("vram_gb"), "amd" if hip else "nvidia", unified=unified)
+    if want == "none":
+        return want
+    stamp = eng / "BUILD.json"
+    meta = json.loads(stamp.read_text(encoding="utf-8"))
+    vsrc = source_hash(VISION_SOURCES)
+    if hip:
+        archs = sorted({str(x).split(":")[0] for x in (gpu.get("archs") or [gpu.get("arch")]) if x})
+        build_vision_hip(eng, stamp, meta, None, vsrc, archs, want)
+    else:
+        build_vision_cpu(eng, stamp, meta, None, vsrc)
+    return want
+
+
 def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None, amd=None):
     """Step 4 for a model that runs on the engine of its own shape (a Qwen4 model whose geometry is not Flash-Next's: strata_control/shape_engine.py). That engine is a
     separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4` / `strata-inkling` / `strata-nemochonk` locally (#6588)."""
@@ -11839,6 +11861,8 @@ def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None, amd=No
         from strata_control import shape_engine
         if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, shape_engine.NEMOCHONK_SHAPE, qwen4_family.SHAPE):
             eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
+            if eng is not None and shape == qwen4_family.SHAPE:
+                q4_build_vision_reader(a, eng, gpu, hip)
             if eng is not None:
                 exe_path = eng / (qwen4_family.EXE if shape == qwen4_family.SHAPE else shape_engine.exe_name(shape))
                 SHAPE_ENGINE["local_exe"] = str(exe_path)

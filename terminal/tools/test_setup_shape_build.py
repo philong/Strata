@@ -150,7 +150,7 @@ class Qwen4BuildProgram(unittest.TestCase):
             (eng / "BUILD.json").write_text('{"source": "local", "lib_dirs": ["/opt/rocm/lib"]}', encoding="utf-8")
             setup.SHAPE_ENGINE.clear()
             setup.SHAPE_ENGINE.update({"shape": F.SHAPE})
-            a = mock.Mock(build=True, yes=True)
+            a = mock.Mock(build=True, yes=True, vision_mode=None, vision="no")
             try:
                 with mock.patch.object(setup, "CONTROL", False), mock.patch.object(setup, "llama_cpp_if_here", return_value=None), \
                         mock.patch.object(setup.sys, "platform", "linux"), \
@@ -168,7 +168,7 @@ class Qwen4BuildProgram(unittest.TestCase):
             (eng / "BUILD.json").write_text('{"source": "local", "lib_dirs": ["/opt/rocm/lib"]}', encoding="utf-8")
             setup.SHAPE_ENGINE.clear()
             setup.SHAPE_ENGINE["shape"] = shape_engine.NEMOCHONK_SHAPE
-            a = mock.Mock(build=True, yes=True)
+            a = mock.Mock(build=True, yes=True, vision_mode=None, vision="no")
             try:
                 with mock.patch.object(setup, "CONTROL", False), mock.patch.object(setup, "llama_cpp_if_here", return_value=None), \
                         mock.patch.object(setup.sys, "platform", "linux"), \
@@ -179,6 +179,80 @@ class Qwen4BuildProgram(unittest.TestCase):
                     self.assertEqual(lib_dirs, ["/opt/rocm/lib"])
             finally:
                 setup.SHAPE_ENGINE.clear()
+
+
+class Qwen4PictureReader(unittest.TestCase):
+    """setup --build on Qwen4: the picture reader goes beside the local `strata` only when pictures are asked; on AMD the HIP reader too (for "gpu")."""
+
+    def reader(self, vision, gpu, *, hip):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = Path(tmp)
+            (eng / "BUILD.json").write_text('{"source": "local", "entrypoint": "strata"}', encoding="utf-8")
+            with mock.patch.object(setup, "build_vision_hip") as vhip, mock.patch.object(setup, "build_vision_cpu") as vcpu:
+                got = setup.q4_build_vision_reader(mock.Mock(vision_mode=None, vision=vision), eng, gpu, hip)
+            return got, vhip, vcpu
+
+    def test_pictures_off_compiles_no_reader(self):
+        for hip in (True, False):
+            got, vhip, vcpu = self.reader("no", {"arch": "gfx1150", "vram_gb": 16.0}, hip=hip)
+            self.assertEqual(got, "none")
+            vhip.assert_not_called()
+            vcpu.assert_not_called()
+
+    def test_amd_gpu_gets_the_hip_reader_for_the_card(self):
+        got, vhip, vcpu = self.reader("gpu", {"arch": "gfx1150:sramecc-:xnack-", "vram_gb": 16.0}, hip=True)
+        self.assertEqual(got, "gpu")
+        self.assertEqual((vhip.call_args.args[5], vhip.call_args.args[6]), (["gfx1150"], "gpu"))
+        vcpu.assert_not_called()                                   # build_vision_hip compiles the CPU reader itself (the fallback)
+
+    def test_amd_cpu_gets_only_the_cpu_reader(self):
+        got, vhip, _ = self.reader("cpu", {"arch": "gfx1150", "vram_gb": 16.0}, hip=True)
+        self.assertEqual((got, vhip.call_args.args[6]), ("cpu", "cpu"))
+
+    def test_nvidia_gets_the_cpu_reader(self):
+        got, vhip, vcpu = self.reader("cpu", {"arch": 86, "vram_gb": 24.0}, hip=False)
+        self.assertEqual(got, "cpu")
+        vhip.assert_not_called()
+        vcpu.assert_called_once()
+
+    def test_the_hip_reader_built_here_is_the_one_setup_picks(self):
+        """build_vision_hip's BUILD.json is what vision_reader.choose reads: the folder answers "gpu" for the card it was built for."""
+        from strata_control import vision_reader
+        with tempfile.TemporaryDirectory() as tmp:
+            root, eng = Path(tmp), Path(tmp) / "engine-q4_lite"
+            eng.mkdir()
+            (eng / "BUILD.json").write_text('{"source": "local", "entrypoint": "strata"}', encoding="utf-8")
+
+            def fake_cmake(vsrc, bdir, target, defs, *rest):
+                (Path(bdir) / "bin").mkdir(parents=True, exist_ok=True)
+                for name in (setup.VEXE, setup.HVEXE):
+                    (Path(bdir) / "bin" / name).write_text("", encoding="utf-8")
+            with mock.patch.object(setup, "ROOT", root), mock.patch.object(setup, "cmake_build", side_effect=fake_cmake), \
+                    mock.patch.object(setup, "rocm_root", return_value=(Path("/opt/rocm"), ["/opt/rocm/lib"])), \
+                    mock.patch.object(setup, "rocm_clang", return_value=Path("/opt/rocm/llvm/bin/clang++")), \
+                    mock.patch.object(setup, "hip_host_compiler_defs", return_value=[]), \
+                    mock.patch.dict(setup.os.environ, {"ROCM_PATH": "/opt/rocm"}), contextlib.redirect_stdout(io.StringIO()):
+                setup.q4_build_vision_reader(mock.Mock(vision_mode=None, vision="gpu"), eng, {"arch": "gfx1150", "vram_gb": 16.0}, True)
+            self.assertTrue((eng / setup.VEXE).is_file() and (eng / setup.HVEXE).is_file())
+            r = vision_reader.choose(eng, "gpu", windows=False, gpu_arch="gfx1150", archs=setup.reader_archs(eng))
+            self.assertEqual(r.mode, "gpu")
+            self.assertEqual(Path(r.exe).name, setup.HVEXE)
+
+    def test_the_step_asks_for_it_only_for_qwen4(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = Path(tmp)
+            (eng / "BUILD.json").write_text('{"source": "local"}', encoding="utf-8")
+            for shape, called in ((setup.qwen4_family.SHAPE, True), (shape_engine.INKLING_SHAPE, False)):
+                setup.SHAPE_ENGINE.clear()
+                setup.SHAPE_ENGINE["shape"] = shape
+                try:
+                    with mock.patch.object(setup, "CONTROL", False), mock.patch.object(setup, "llama_cpp_if_here", return_value=None), \
+                            mock.patch.object(setup.sys, "platform", "linux"), mock.patch.object(setup, "build_shape_engine", return_value=eng), \
+                            mock.patch.object(setup, "q4_build_vision_reader") as reader:
+                        setup.shape_engine_step(mock.Mock(build=True, yes=True), {"arch": "gfx1150"}, "none", hip=True)
+                    self.assertEqual(reader.called, called, shape)
+                finally:
+                    setup.SHAPE_ENGINE.clear()
 
 
 if __name__ == "__main__":
